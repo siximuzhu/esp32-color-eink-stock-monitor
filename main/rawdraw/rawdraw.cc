@@ -385,9 +385,19 @@ void DrawText(uint8_t* fb, int width, int x, int y, const char* text,
             continue;
         }
 
-        // Calculate glyph position in framebuffer
+        // Calculate glyph position in framebuffer.
+        // LVGL v9: g.ofs_y is measured from the top of the line and g.adv_w is
+        // already in pixels. Do NOT use font->line_height/base_line here: at
+        // runtime they are read incorrectly (line_height=0), which pushed gy
+        // above the screen and clipped the top of the glyphs.
         int gx = cursor_x + g.ofs_x;
-        int gy = cursor_y + font->line_height - font->base_line - g.ofs_y - g.box_h;
+        int gy = cursor_y + g.ofs_y;
+
+        // Medium 字体 '.' 字形数据异常：box_h=2、ofs_y=0（点画在字形框顶部），
+        // 而同行数字主体为 box_h=18、ofs_y=1。将点垂直下移使其与数字底部对齐。
+        if (ch == '.' && font == &SourceHanSansSC_Medium_slim) {
+            gy += 16;
+        }
 
         // Determine bitmap stride (bits per row)
         int row_bits = (g.stride > 0) ? (int)(g.stride * 8) : (int)g.box_w;

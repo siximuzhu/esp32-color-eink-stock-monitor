@@ -4,6 +4,7 @@
 
 #include <esp_log.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -185,7 +186,8 @@ void CustomLcdDisplay::lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, 
 // =======================================================
 CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                                    int width, int height, int offset_x, int offset_y,
-                                   bool mirror_x, bool mirror_y, bool swap_xy, custom_lcd_spi_t _lcd_spi_data) :
+                                   bool mirror_x, bool mirror_y, bool swap_xy, custom_lcd_spi_t _lcd_spi_data,
+                                   bool skip_boot_display) :
     LcdDisplay(panel_io, panel, width, height),
     lcd_spi_data(_lcd_spi_data),
     Width(width), Height(height),
@@ -240,21 +242,30 @@ CustomLcdDisplay::CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_p
         sample_interval_ms = kFourColorSampleIntervalMs;
     }
 
-    ESP_LOGI(TAG, "EPD init");
-    EPD_Init();
-
     // buffer init
     EPD_Clear();
     memcpy(prev_buffer, buffer, lcd_spi_data.buffer_len);
-#if CONFIG_ZECTRIX_EPD_4COLOR_BOOT_TEST_PATTERN
-    if (IsFourColorPanel()) {
-        EPD_DisplayFourColorTestPattern();
+    if (skip_boot_display) {
+        // 股票终端模式：跳过启动白屏刷新。若每次唤醒构造函数先白刷一次（约 20s）：
+        //  ① 非交易时段没有内容刷新跟上，屏幕会一直停留在白屏；
+        //  ② 白刷后面板进入 0x07 深睡+断电，紧接着内容刷新又要重新上电复位一次，
+        //     面板在短时间内两次上电/复位正是深睡唤醒后白屏的高发诱因。
+        // 跳过启动刷新后，每次唤醒只有一次 EPD_Init+Display（内容刷新），面板干净地
+        // 从深睡状态一次性复位启动，减少白屏并省电。
+        ESP_LOGW(TAG, "Skip boot display (stock app controls refresh)");
     } else {
-        EPD_Display();
-    }
+        ESP_LOGI(TAG, "EPD init");
+        EPD_Init();
+#if CONFIG_ZECTRIX_EPD_4COLOR_BOOT_TEST_PATTERN
+        if (IsFourColorPanel()) {
+            EPD_DisplayFourColorTestPattern();
+        } else {
+            EPD_Display();
+        }
 #else
-    EPD_Display();
+        EPD_Display();
 #endif
+    }
     prev_buffer_synced = true;
     if (IsFourColorPanel()) {
         last_sample_tick = xTaskGetTickCount();
@@ -344,6 +355,149 @@ void CustomLcdDisplay::stop_refresh_task() {
     TaskHandle_t t = refresh_task;
     refresh_task = nullptr;
     vTaskDelete(t);
+}
+
+void CustomLcdDisplay::StopAsyncRefreshTask() {
+    stop_refresh_task();
+}
+
+bool CustomLcdDisplay::IsManualRefreshBusy() const {
+    bool busy = false;
+    if (dirty_mutex) {
+        xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+    }
+    busy = manual_refresh_in_progress_;
+    if (dirty_mutex) {
+        xSemaphoreGive(dirty_mutex);
+    }
+    return busy;
+}
+
+// Synchronous FULL refresh: current framebuffer -> panel, sleep after.
+bool CustomLcdDisplay::RefreshFull() {
+    if (!buffer || !tx_buf || !prev_buffer) return false;
+    if (IsManualRefreshBusy()) return false;
+
+    if (dirty_mutex) {
+        xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        if (manual_refresh_in_progress_) {
+            xSemaphoreGive(dirty_mutex);
+            return false;
+        }
+        manual_refresh_in_progress_ = true;
+        pending = false;
+        urgent_refresh = false;
+        force_full_refresh_ = false;
+        dirty = {0, 0, 0, 0};
+        memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
+        xSemaphoreGive(dirty_mutex);
+    } else {
+        memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
+    }
+
+    // 深睡唤醒后 SPI 外设/引脚可能残留异常状态，导致 0x10 DTM1 数据传输错误
+    // （现象：刷新"闪几下"后画面全白）。每次刷新前强制重新初始化 SPI 与引脚，确保可靠。
+    spi_port_init();
+    spi_gpio_init();
+    ESP_LOGW(TAG, "RefreshFull begin: reset=%d pwr=%d rst=%d busy=%d",
+             (int)esp_reset_reason(),
+             gpio_get_level((gpio_num_t)lcd_spi_data.power),
+             gpio_get_level((gpio_num_t)lcd_spi_data.rst),
+             gpio_get_level((gpio_num_t)lcd_spi_data.busy));
+
+    // 深睡唤醒后 EPD 偶发未就绪（0x07 deep sleep 未干净退出 / BUSY 时序异常 / 上电
+    // 复位不彻底），若初始化或刷新阶段 BUSY 等待超时（epd_ok_==false），整轮断电重来
+    // 一次，避免"刷一半全白"。正常情况下只执行一次。
+    int attempts = 0;
+    const TickType_t refresh_start_tick = xTaskGetTickCount();
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+        attempts = attempt;
+        if (attempt > 1) {
+            ESP_LOGW(TAG, "EPD refresh retry %d: full power-cycle", attempt);
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        EPD_Init();
+        if (!epd_ok_) {
+            ESP_LOGW(TAG, "EPD_Init busy timeout (attempt %d), retrying", attempt);
+            continue;
+        }
+        EPD_Display();  // uses tx_buf; ends with EPD_TurnOnDisplay -> power off + deep sleep
+        if (epd_ok_) break;
+        ESP_LOGW(TAG, "EPD_Display busy timeout (attempt %d), retrying", attempt);
+    }
+    ESP_LOGW(TAG, "RefreshFull done: ok=%d attempts=%d elapsed=%u ms",
+             epd_ok_ ? 1 : 0, attempts,
+             (unsigned)((xTaskGetTickCount() - refresh_start_tick) * portTICK_PERIOD_MS));
+
+    if (dirty_mutex) {
+        xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
+        prev_buffer_synced = true;
+        manual_refresh_in_progress_ = false;
+        refresh_in_progress = false;
+        xSemaphoreGive(dirty_mutex);
+    } else {
+        memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
+        prev_buffer_synced = true;
+    }
+    return true;
+}
+
+// Synchronous PARTIAL refresh: interleave prev frame + current framebuffer.
+// 注意：SSD2683 四色屏的局刷路径会把 2bpp 降为 1bpp（红/黄会变黑），
+// 为保证告警标红等颜色正确，四色屏退化为全刷；黑白屏使用真正的局刷。
+bool CustomLcdDisplay::RefreshPartial() {
+    if (!buffer || !tx_buf || !prev_buffer) return false;
+    if (IsManualRefreshBusy()) return false;
+
+    if (dirty_mutex) {
+        xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        if (manual_refresh_in_progress_) {
+            xSemaphoreGive(dirty_mutex);
+            return false;
+        }
+        manual_refresh_in_progress_ = true;
+        pending = false;
+        urgent_refresh = false;
+        force_full_refresh_ = false;
+        dirty = {0, 0, 0, 0};
+        memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
+        xSemaphoreGive(dirty_mutex);
+    } else {
+        memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
+    }
+
+    EPD_Init();
+    if (IsFourColorPanel()) {
+        EPD_Display();      // 四色屏局刷丢失颜色，退化为全刷以保证颜色正确
+    } else {
+        EPD_DisplayPart();  // interleaves prev_buffer + tx_buf; sleeps panel after
+    }
+
+    if (dirty_mutex) {
+        xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
+        prev_buffer_synced = true;
+        manual_refresh_in_progress_ = false;
+        refresh_in_progress = false;
+        xSemaphoreGive(dirty_mutex);
+    } else {
+        memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
+        prev_buffer_synced = true;
+    }
+    return true;
+}
+
+void CustomLcdDisplay::SyncPrevFromCurrent() {
+    if (!buffer || !prev_buffer) return;
+    if (dirty_mutex) {
+        xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+    }
+    memcpy(prev_buffer, buffer, lcd_spi_data.buffer_len);
+    prev_buffer_synced = true;
+    if (dirty_mutex) {
+        xSemaphoreGive(dirty_mutex);
+    }
 }
 
 void CustomLcdDisplay::UpdateDisplayBusyLocked() {
@@ -672,6 +826,14 @@ void CustomLcdDisplay::spi_gpio_init() {
     int dc   = lcd_spi_data.dc;
     int busy = lcd_spi_data.busy;
 
+    // 深睡唤醒后可能残留 GPIO hold（深睡前 EPD_PowerOff/LED 等对引脚 hold），
+    // 先全部释放，确保引脚可被重新配置，避免刷新命令/数据传不出去
+    gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
+    gpio_hold_dis((gpio_num_t)rst);
+    gpio_hold_dis((gpio_num_t)cs);
+    gpio_hold_dis((gpio_num_t)dc);
+    gpio_hold_dis((gpio_num_t)busy);
+
     gpio_config_t gpio_conf = {};
     gpio_conf.intr_type     = GPIO_INTR_DISABLE;
     gpio_conf.mode          = GPIO_MODE_OUTPUT;
@@ -762,7 +924,9 @@ void CustomLcdDisplay::spi_port_rx_init() {
 void CustomLcdDisplay::read_busy() {
     int busy = lcd_spi_data.busy;
     const TickType_t start = xTaskGetTickCount();
-    const TickType_t timeout = pdMS_TO_TICKS(IsFourColorPanel() ? 120000 : 30000);
+    // 四色屏实测刷新最长约 20 秒，超时给 25 秒保险；
+    // 若超时则放弃等待继续（避免刷新卡死导致长时间无法进入深睡）
+    const TickType_t timeout = pdMS_TO_TICKS(IsFourColorPanel() ? 25000 : 30000);
     TickType_t last_log = start;
 
     while (gpio_get_level((gpio_num_t)busy) == 0) {
@@ -774,10 +938,15 @@ void CustomLcdDisplay::read_busy() {
         if ((now - start) >= timeout) {
             ESP_LOGE(TAG, "EPD busy timeout after %u ms, continuing",
                      (unsigned)((now - start) * portTICK_PERIOD_MS));
+            epd_ok_ = false;  // 面板未在超时内就绪：标记失败，供 RefreshFull 断电重试
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+}
+
+bool CustomLcdDisplay::IsPanelBusy() const {
+    return gpio_get_level((gpio_num_t)lcd_spi_data.busy) == 0;
 }
 
 // =======================================================
@@ -900,16 +1069,30 @@ void CustomLcdDisplay::EPD_PowerOff(){
 // Init
 // =======================================================
 void CustomLcdDisplay::EPD_Init() {
+    // 彻底复位 EPD：先完全断电（PWR=0）再上电，确保面板从任何 deep sleep/异常状态
+    // （深睡唤醒后面板仍处于上次的 0x07 deep sleep）完全恢复，避免"闪几下后全白"。
+    // 时序给足裕量：深睡唤醒后个别批次面板上电/复位需要更长时间才能完全就绪。
+    // 关键：RST 拉高后先固定等待约 300ms 再等待 BUSY 释放。若不固定等待，面板尚未
+    // 开始驱动 BUSY 前，BUSY 会被 ESP 端上拉视为"空闲"，导致 0xE9/0x10 等命令过早
+    // 发出而丢失 → 刷新结果全白（深睡唤醒后高频出现，冷启动基本正常）。
+    epd_ok_ = true;  // 每次初始化重置健康标志（read_busy 超时会置 false）
+    gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
+    gpio_set_level((gpio_num_t)lcd_spi_data.power, 0);
+    vTaskDelay(pdMS_TO_TICKS(200));   // 完全断电（确保面板彻底放电）
     EPD_PowerOn();
-    vTaskDelay(pdMS_TO_TICKS(10));
-    set_rst_1();
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(200));   // PWR 上电稳定
     set_rst_0();
-    vTaskDelay(pdMS_TO_TICKS(20));
+    vTaskDelay(pdMS_TO_TICKS(200));   // RST 低电平确保面板复位退出 deep sleep
     set_rst_1();
-    vTaskDelay(pdMS_TO_TICKS(10));
-
+    vTaskDelay(pdMS_TO_TICKS(300));   // 固定等待：确保面板完成复位/启动，避免 BUSY 虚高导致命令过早发送
     read_busy();
+
+    ESP_LOGW(TAG, "EPD_Init done: reset=%d pwr=%d rst=%d busy=%d ok=%d",
+             (int)esp_reset_reason(),
+             gpio_get_level((gpio_num_t)lcd_spi_data.power),
+             gpio_get_level((gpio_num_t)lcd_spi_data.rst),
+             gpio_get_level((gpio_num_t)lcd_spi_data.busy),
+             epd_ok_ ? 1 : 0);
 
     if (IsFourColorPanel()) {
         EPD_SendCommand(0xE9);

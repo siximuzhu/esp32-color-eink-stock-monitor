@@ -9,8 +9,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
-#include "application.h"
-#include "system_info.h"
+#include "stock/stock_app.h"
 
 #define TAG "main"
 
@@ -66,7 +65,6 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(ret);
     LogNvsStats();
 
-    auto& app = Application::GetInstance();
-    app.Initialize();
-    app.Run();  // This function runs the main event loop and never returns
+    // 启动低功耗股票行情终端（复用硬件驱动，不含原业务逻辑）
+    stock::StockApp::Instance().Run();
 }

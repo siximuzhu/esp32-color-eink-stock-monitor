@@ -1,110 +1,59 @@
 set(SOURCES
-    "application.cc"
+    # ---- 低功耗股票行情终端（复用硬件驱动，新业务逻辑） ----
+    "stock/stock_config.cc"
+    "stock/board_hw.cc"
+    "stock/epd_controller.cc"
+    "stock/stock_ui.cc"
+    "stock/stock_data.cc"
+    "stock/network_service.cc"
+    "stock/config_server.cc"
+    "stock/battery.cc"
+    "stock/beeper.cc"
+    "stock/alert_manager.cc"
+    "stock/scheduler.cc"
+    "stock/stock_app.cc"
+
     "main.cc"
     "settings.cc"
-    "system_info.cc"
-    "audio/audio_codec.cc"
-    "audio/audio_service.cc"
-    "audio/codecs/es8311_audio_codec.cc"
-    "audio/processors/audio_debugger.cc"
-    "audio/processors/no_audio_processor.cc"
+
+    # 显示驱动基类链（4 色墨水屏 CustomLcdDisplay 依赖）
     "display/display.cc"
     "display/lcd_display.cc"
     "display/ui_page_registry.cc"
-    "display/pages/factory_test_page_adapter.cc"
-    # F5: LVGL display files kept - lcd_display.cc depends on LvglDisplay base class
     "display/lvgl_display/lvgl_display.cc"
     "display/lvgl_display/lvgl_theme.cc"
     "display/lvgl_display/lvgl_font.cc"
-    "common/sleep_manager.cc"
-    "boards/common/board.cc"
+
+    # 板级硬件驱动（复用）
     "boards/common/button.cc"
     "boards/common/i2c_bus_lock.cc"
     "boards/common/i2c_device.cc"
-    "boards/zectrix/zectrix_nfc.cc"
     "boards/zectrix-s3-epaper-4.2/board_power_bsp.cc"
     "boards/zectrix-s3-epaper-4.2/charge_status.cc"
     "boards/zectrix-s3-epaper-4.2/custom_lcd_display.cc"
     "boards/zectrix-s3-epaper-4.2/i2c_power_hook.cc"
     "boards/zectrix-s3-epaper-4.2/rtc_pcf8563.cc"
-    "boards/zectrix-s3-epaper-4.2/zectrix-s3-epaper-4.2.cc"
-    "boards/zectrix-s3-epaper-4.2/FT/acoustic_selftest.cc"
-    "boards/zectrix-s3-epaper-4.2/FT/factory_test_service.cc"
+
+    # 通用支撑（显示驱动使用 sm_kick/sm_set_busy）
+    "common/sleep_manager.cc"
+
+    # rawdraw 帧缓冲绘制核心（不依赖 LVGL）
     "rawdraw/rawdraw.cc"
-    "rawdraw/theme.cc"
-    "rawdraw/layout_utils.cc"
-    "rawdraw/framebuffer.cc"
-    "rawdraw/layers.cc"
-    "rawdraw/refresh.cc"
-    "rawdraw/clock.cc"
-    "rawdraw/components/bubble.cc"
-    "rawdraw/components/button.cc"
-    "rawdraw/components/scrollview.cc"
-    "rawdraw/components/panel.cc"
-    "rawdraw/components/progress_bar.cc"
-    "rawdraw/components/toggle.cc"
-    "rawdraw/components/slider.cc"
-    "rawdraw/components/card.cc"
-    "rawdraw/components/list_item.cc"
-    "rawdraw/components/status_bar.cc"
-    "rawdraw/components/footer_bar.cc"
-    "rawdraw/components/modal.cc"
-    "rawdraw/components/voice_wakeup.cc"
-    "rawdraw/components/weather_card.cc"
-    "rawdraw/components/calendar.cc"
-    "common/weather_api.cc"
-    "common/photo_storage.cc"
-    "common/photo_downloader.cc"
-    "common/storage_manager.cc"
-    "common/nvs_state.cc"
-    "common/bluetooth_manager.cc"
-    "common/ble_gatt_service.cc"
-    "common/ble_image_receiver.cc"
-    "common/holiday_fetcher.cc"
-    "ui/widgets/status_bar.cc"
-    "ui/renderers/rawdraw/ebook_renderer.cc"
-    "ui/renderers/rawdraw/chat_renderer.cc"
-    "ui/renderers/rawdraw/settings_renderer.cc"
-    "ui/renderers/rawdraw/wifi_renderer.cc"
-    "ui/renderers/rawdraw/weather_renderer.cc"
-    "ui/renderers/rawdraw/weather_detail_renderer.cc"
-    "ui/renderers/rawdraw/lifebar_renderer.cc"
-    "ui/renderers/rawdraw/almanac_renderer.cc"
-    "ui/renderers/rawdraw/log_renderer.cc"
-    "ui/renderers/rawdraw/yearprogress_renderer.cc"
-    "ui/renderers/rawdraw/calendar_renderer.cc"
-    "ui/renderers/rawdraw/photo_gallery.cc"
-    "ui/renderers/rawdraw/photo_detail_renderer.cc"
-    "ui/renderers/rawdraw/news_renderer.cc"
-    "ui/renderers/rawdraw/font_debug_renderer.cc"
-    "ui/renderers/rawdraw/font_metrics_renderer.cc"
-    "ui/renderers/rawdraw/ap_transfer_renderer.cc"
-    "ui/renderers/rawdraw/ap_transfer_server.cc"
-    "ui/rawdraw_ui_manager.cc"
-    "ui/epd_refresh.cc"
-    "streaming/text_chunker.cc"
-    "streaming/tts_streamer.cc"
-    "streaming/stream_pipeline.cc"
+
+    # 音频编解码驱动（蜂鸣器"滴滴"两声复用 ES8311）
+    "audio/audio_codec.cc"
+    "audio/codecs/es8311_audio_codec.cc"
 )
 
 set(INCLUDE_DIRS
     "."
+    "stock"
     "audio"
     "display"
-    # F5: LVGL include directory kept for header compatibility, source files disabled
     "display/lvgl_display"
-    "ui"
-    "ui/pages"
-    "ui/widgets"
-    "ui/renderers"
-    "ui/renderers/common"
-    "ui/renderers/rawdraw"
-    "streaming"
-    "protocols"
-    "components/78__esp-ml307/include"
     "boards/common"
+    "boards/zectrix-s3-epaper-4.2"
     "rawdraw"
-    "rawdraw/components"
     "common"
 )
 
@@ -112,32 +61,36 @@ idf_component_register(
     SRCS ${SOURCES}
     INCLUDE_DIRS ${INCLUDE_DIRS}
     REQUIRES
-        spiffs
-        mbedtls
-        spi_flash
-        efuse
-        driver
-        esp_wifi
-        bt
-        nvs_flash
-        78__esp-opus
-        78__esp-wifi-connect
+        esp_lvgl_port
+        lvgl__lvgl
         78__xiaozhi-fonts
-        esp_app_format
-        app_update
-        esp_partition
-        fatfs
+        espressif__button
+        espressif__esp_codec_dev
         esp_driver_i2s
-        esp_http_client
-        esp_https_ota
-        json
-        esp_timer
-        esp_http_server
-        mqtt
-        esp_psram
-        esp_lcd
+        esp_adc
+        esp_wifi
         esp_netif
         esp_event
+        esp_http_client
+        esp_http_server
+        nvs_flash
+        esp_lcd
+        driver
+        esp_timer
+        esp_pm
+        esp_psram
+        spi_flash
+        esp_partition
+        app_update
+        efuse
+        lwip
+        mbedtls
+        esp-tls
+        tcp_transport
+        http_parser
+        freertos
+        esp_common
+        esp_system
         log
 )
 

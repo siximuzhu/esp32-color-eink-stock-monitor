@@ -51,9 +51,11 @@ typedef struct {
 
 class CustomLcdDisplay : public LcdDisplay {
 public:
+    // skip_boot_display=true：跳过构造函数中的启动白屏刷新（股票终端用，自行控制刷新时机）
     CustomLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                   int width, int height, int offset_x, int offset_y,
-                  bool mirror_x, bool mirror_y, bool swap_xy,custom_lcd_spi_t _lcd_spi_data);
+                  bool mirror_x, bool mirror_y, bool swap_xy,custom_lcd_spi_t _lcd_spi_data,
+                  bool skip_boot_display = false);
     ~CustomLcdDisplay();
 
     void WriteRaw1bpp(int x, int y, int w, int h, const uint8_t* data, size_t len) override;
@@ -68,6 +70,23 @@ public:
     void EPD_Init_Partial();
     void EPD_DisplayPart();
     void EPD_DrawColorPixel(uint16_t x, uint16_t y,uint8_t color);
+
+    // ---- Direct (synchronous) refresh control for the stock-ticker app ----
+    // Stop the internal async refresh task so the app fully controls refresh
+    // timing (full/partial decision, min interval, mutex, sleep). Call once
+    // after construction.
+    void StopAsyncRefreshTask();
+    // Synchronous FULL refresh: send current framebuffer, sleep panel after.
+    bool RefreshFull();
+    // Synchronous PARTIAL refresh: interleave previous frame + current
+    // framebuffer (SSD2683 partial update), sleep panel after.
+    bool RefreshPartial();
+    // Copy current framebuffer into the "last displayed" snapshot.
+    void SyncPrevFromCurrent();
+    // true while a manual refresh (RefreshFull/RefreshPartial) is running.
+    bool IsManualRefreshBusy() const;
+    // true while the panel BUSY line is asserted (refresh in progress).
+    bool IsPanelBusy() const;
 
     // Immediate refresh without forcing a full e-paper update.
     void RequestUrgentRefresh() override;
@@ -138,6 +157,7 @@ private:
     void WRITE_VLINE_TO_HLINE();
 
     uint8_t bw_threshold    = 200;
+    bool epd_ok_ = true;   // EPD 健康标志：read_busy 超时置 false（RefreshFull 据此断电重试）
 
     // -------------------------
     // Async refresh mechanism
@@ -161,6 +181,7 @@ private:
     bool prev_buffer_synced = false;  // 标志：prev_buffer 是否已与屏幕同步
     bool refresh_in_progress = false;
     bool refresh_busy_seen_ = false;
+    bool manual_refresh_in_progress_ = false;
     uint32_t next_kick_ms_ = 0;
     std::function<void()> on_refresh_idle_;
 

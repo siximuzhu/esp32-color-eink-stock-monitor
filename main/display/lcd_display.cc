@@ -1,7 +1,6 @@
 #include "lcd_display.h"
 
 #include "lvgl_theme.h"
-#include "pages/factory_test_page_adapter.h"
 #include "settings.h"
 
 #include <esp_log.h>
@@ -155,22 +154,9 @@ bool LcdDisplay::IsFactoryTestPageActive() {
 
 void LcdDisplay::SetupUI() {
     DisplayLockGuard lock(this);
-    if (ui_setup_done_) {
-        return;
-    }
-
-    auto factory_test_page = std::make_unique<FactoryTestPageAdapter>(this);
-    factory_test_page_adapter_ = factory_test_page.get();
-    if (!RegisterPageLocked(std::move(factory_test_page))) {
-        factory_test_page_adapter_ = nullptr;
-        return;
-    }
-
-    if (!SwitchPageLocked(UiPageId::FactoryTest)) {
-        ESP_LOGW(kTag, "Failed to switch to FT page");
-        return;
-    }
-
+    // 股票行情终端不注册任何工厂测试页面；保持 factory_test_* 为空即可。
+    factory_test_page_adapter_ = nullptr;
+    factory_test_screen_ = nullptr;
     ui_setup_done_ = true;
 }
 

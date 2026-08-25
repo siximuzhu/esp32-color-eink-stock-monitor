@@ -6,8 +6,6 @@
 #include <esp_timer.h>
 #include <esp_sleep.h>
 
-#include "application.h"
-
 namespace {
 int64_t NowMs() {
     return esp_timer_get_time() / 1000;
@@ -70,9 +68,8 @@ void SleepManager::Release(const char* /*reason*/) {
 }
 
 bool SleepManager::CanSleepNow() const {
-    if (!Application::GetInstance().CanEnterSleepMode()) {
-        return false;
-    }
+    // 注：原实现依赖 Application 业务层；股票行情终端不使用本调用，
+    // 仅保留忙碌/保持/截止时间判定。
 
     if (g_sm.busy_mask.load(std::memory_order_acquire) != 0) {
         return false;
